@@ -762,6 +762,28 @@ function includeStaticRoots(patterns: string[]): string[] {
 }
 
 /**
+ * The folders inside a `vendor/` that an `include` pattern writes out:
+ * `vendor/acme/` for `"vendor/acme/"`. A broad pattern never brings in a
+ * dependency folder, but one that names a package in it asks for that package
+ * (a company's own Composer packages, installed from source). `vendor/` by
+ * itself names no package and stays out, as does every other default.
+ */
+function openVendorRoots(patterns: string[]): string[] {
+  return patterns
+    .flatMap((p) => includeStaticRoots([p]))
+    .filter((root) => /(?:^|\/)vendor\/[^/]+\//.test(root));
+}
+
+/** Whether a built-in default drops `rel`, reading a path in an opened vendor folder from that folder on. */
+function droppedByDefault(rel: string, defaults: Ignore, openRoots: string[]): boolean {
+  for (const root of openRoots) {
+    if (rel.startsWith(root)) return rel !== root && defaults.ignores(rel.slice(root.length));
+    if (rel.endsWith('/') && root.startsWith(rel)) return false;
+  }
+  return defaults.ignores(rel);
+}
+
+/**
  * A folder's real path, for the include walk's cycle guard. The OS's realpath
  * is one call a folder, where the JS one stats every part of the path, which
  * made the walk the bulk of a `status` on a project that includes a large
@@ -795,6 +817,7 @@ function collectIncludedFiles(
   exclude: Ignore | null,
   roots: string[],
   overrides: Record<string, Language>,
+  openRoots: string[] = [],
 ): Set<string> {
   const out = new Set<string>();
   const defaults = defaultsOnlyIgnore();
@@ -802,7 +825,7 @@ function collectIncludedFiles(
 
   const consider = (abs: string, rel: string, isDir: boolean): void => {
     if (isDir) {
-      if (defaults.ignores(rel + '/')) return; // never node_modules/dist/… via include
+      if (droppedByDefault(rel + '/', defaults, openRoots)) return; // never node_modules/dist/… via include
       // An explicit `exclude` always wins over `include`; prune the whole subtree
       // here so a large excluded dir (a committed frontend's own vendored deps,
       // build output, …) is never walked — the per-file guard below still catches
@@ -810,7 +833,7 @@ function collectIncludedFiles(
       if (exclude && exclude.ignores(rel + '/')) return;
       walk(abs);
     } else {
-      if (defaults.ignores(rel)) return;
+      if (droppedByDefault(rel, defaults, openRoots)) return;
       if (!include.ignores(rel)) return;
       if (exclude && exclude.ignores(rel)) return;
       if (!isSourceFile(rel, overrides, rootDir)) return;
@@ -867,8 +890,9 @@ function collectIncludedFiles(
 function collectIncludedFilesForRoot(rootDir: string): Set<string> {
   const include = loadIncludeMatcher(rootDir);
   if (!include) return new Set();
-  const roots = includeStaticRoots(loadIncludePatterns(rootDir));
-  return collectIncludedFiles(rootDir, include, loadExcludeMatcher(rootDir), roots, loadExtensionOverrides(rootDir));
+  const patterns = loadIncludePatterns(rootDir);
+  return collectIncludedFiles(rootDir, include, loadExcludeMatcher(rootDir), includeStaticRoots(patterns),
+    loadExtensionOverrides(rootDir), openVendorRoots(patterns));
 }
 
 /**
@@ -1163,6 +1187,8 @@ export class ScopeIgnore {
      * list never holds a worktree's files in the first place.
      */
     private linkedWorktrees: LinkedWorktreeProbe | null = null,
+    /** Folders inside a `vendor/` that `include` names (see openVendorRoots). */
+    private openRoots: string[] = [],
   ) {
     // Longest root first so paths in nested embedded repos hit the innermost matcher.
     this.embedded = [...embedded].sort((a, b) => b.root.length - a.root.length);
@@ -1194,7 +1220,7 @@ export class ScopeIgnore {
     // User `include`: force first-party source in despite `.gitignore`. Never
     // resurfaces a built-in default-ignored dir (node_modules/dist/…), so an
     // include pattern can't accidentally pull in dependency/build trees.
-    if (this.include && !this.defaults.ignores(rel)) {
+    if (this.include && !droppedByDefault(rel, this.defaults, this.openRoots)) {
       if (rel.endsWith('/')) {
         // A directory on (or leading to) an included subtree must stay walkable
         // so the watcher/walker descends to reach the forced-in files.
@@ -1258,6 +1284,7 @@ export function buildScopeIgnore(rootDir: string, embeddedRoots?: Iterable<strin
     // git made, which holds no worktree's files. Everyone else (the watcher,
     // a scoped sync) is handed single paths and has to ask.
     embeddedRoots ? null : new LinkedWorktreeProbe(rootDir),
+    include ? openVendorRoots(loadIncludePatterns(rootDir)) : [],
   );
 }
 
