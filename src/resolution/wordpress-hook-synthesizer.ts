@@ -9,12 +9,16 @@
  *
  * Two sources, and an edge says which it came from:
  *
- *  - The text. A hook's name is read from strings, class constants, properties
- *    with a string default and what is joined of them; a part only known when
- *    the code runs (`"save_{$type}"`) links to a name with the
- *    same known parts only, and the edge is marked `dynamic`. A callback counts when its function or class can be told
- *    from the registration. A closure has no node of its own: the edge goes to
- *    the function it is written in, marked `closure`.
+ *  - The text. A hook's name is worked out as the set of strings it can be: from
+ *    literals, class constants, what a property is set to in the class and those
+ *    above and below it (`'thankyou_' . $this->id`), a list walked by `foreach`,
+ *    what a method returns, what a method's own class passes it, and
+ *    `current_filter()`. A part that can't be worked out stands for any text.
+ *    Such a name links to the same name written the same way, and to a hook that
+ *    nobody fires by its whole name when no more specific name fits it; those
+ *    edges are marked `dynamic`. A callback counts when its function or class
+ *    can be told from the registration. A closure has no node of its own: the
+ *    edge goes to the function it is written in, marked `closure`.
  *  - A recording (`.codegraph-wp-hooks.jsonl` in the project root), written by
  *    the mu-plugin in scripts/wordpress/ on a development site: which code
  *    fired a hook and what WordPress then ran. Those edges are `observed`.
@@ -28,6 +32,7 @@ import type { MaybeYield } from './cooperative-yield';
 import { stripCommentsForRegex } from './strip-comments';
 import { nodesAroundLineIn } from './nodes-around';
 import { enclosingFn, lineAt } from './synth-utils';
+import { isTestPath } from '../search/query-utils';
 
 const PHP_FILE = /\.(?:php|inc|phtml)$/i;
 /** Not a method, a static call, a variable or a declaration of the same name. */
@@ -47,6 +52,12 @@ const MAX_PAIRS_PER_HOOK = 2000;
 const MIN_PATTERN_LETTERS = 6;
 /** Stands in a hook's name for a part only known when the code runs. */
 const ANY = '\0';
+/** Stands for `current_filter()` until it is known which hooks run the function it is in. */
+const CURRENT = '\x01';
+/** A name that could be more strings than this counts as not known. */
+const MAX_VALUES = 400;
+/** How far a name is followed through variables, properties, methods and parameters. */
+const MAX_DEPTH = 6;
 const CLOSURE_RE = /^(?:static\s+)?(?:function\b|fn\b)/;
 /** The recording of a running site's hooks, one JSON object per line. */
 export const WORDPRESS_HOOK_RECORDING = '.codegraph-wp-hooks.jsonl';
@@ -96,25 +107,54 @@ function plainString(expr: string): string | null {
 
 const simpleName = (s: string): string => s.slice(s.lastIndexOf('\\') + 1);
 
-/** The parts of `a . b . c`, split outside strings and brackets. */
-function joinedParts(expr: string): string[] {
+/** `text` split at each `at` outside strings and brackets, each part trimmed. */
+function splitTop(text: string, at: string): string[] {
   const parts: string[] = [];
   let depth = 0;
   let start = 0;
-  for (let i = 0; i < expr.length; i++) {
-    const c = expr[i]!;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
     if (c === "'" || c === '"') {
-      for (i++; i < expr.length && expr[i] !== c; i++) if (expr[i] === '\\') i++;
+      for (i++; i < text.length && text[i] !== c; i++) if (text[i] === '\\') i++;
     } else if (c === '(' || c === '[' || c === '{') depth++;
     else if (c === ')' || c === ']' || c === '}') depth--;
-    else if (c === '.' && depth === 0) { parts.push(expr.slice(start, i).trim()); start = i + 1; }
+    else if (depth === 0 && text.startsWith(at, i)) {
+      parts.push(text.slice(start, i).trim());
+      i += at.length - 1;
+      start = i + 1;
+    }
   }
-  parts.push(expr.slice(start).trim());
+  parts.push(text.slice(start).trim());
   return parts;
+}
+/** The text from just after an opening bracket to the one that closes it; null when it doesn't close. */
+function bracketBody(text: string, from: number): string | null {
+  let depth = 1;
+  for (let i = from; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === "'" || c === '"') {
+      for (i++; i < text.length && text[i] !== c; i++) if (text[i] === '\\') i++;
+    } else if (c === '(' || c === '[' || c === '{') depth++;
+    else if ((c === ')' || c === ']' || c === '}') && --depth === 0) return text.slice(from, i);
+  }
+  return null;
+}
+/** The arguments when all of `expr` is one call of `name`. */
+function callArgs(expr: string, name: string): string[] | null {
+  const m = new RegExp(`^\\\\?${name}\\s*\\(`).exec(expr);
+  const body = m && bracketBody(expr, m[0].length);
+  return body !== null && m![0].length + body.length + 1 === expr.length ? splitTop(body, ',').filter((a) => a !== '') : null;
 }
 
 /** Whether a partly known name spells enough to link by. */
 const saysEnough = (name: string): boolean => name.replace(/[^A-Za-z]/g, '').length >= MIN_PATTERN_LETTERS;
+/** What a partly known name fits. */
+function patternOf(name: string): RegExp {
+  return new RegExp(`^${name.split(ANY).map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[^\\s\\0]+')}$`);
+}
+
+/** A file being read: its text without comments, and its nodes. */
+interface Text { file: string; src: string; nodes: readonly Node[] }
 interface Site { file: string; line: number }
 interface Callback { node: Node; closure?: true }
 interface Registration extends Site { target: Node; closure?: true }
@@ -167,6 +207,94 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     return null;
   };
 
+  /** The files last read, without their comments. */
+  const texts = new Map<string, Text>();
+  const textOf = (file: string): Text => {
+    let text = texts.get(file);
+    if (text) return text;
+    text = { file, src: stripCommentsForRegex(ctx.readFile(file) ?? '', 'php'), nodes: ctx.getNodesInFile(file) };
+    if (texts.size >= 200) texts.delete(texts.keys().next().value!);
+    texts.set(file, text);
+    return text;
+  };
+  /** Where a class is written: its file, and the offsets it spans there. */
+  const bodyOf = (cls: Node): { text: Text; from: number; to: number } => {
+    const text = textOf(cls.filePath);
+    let from = 0;
+    for (let line = 1; line < cls.startLine && from >= 0; line++) from = text.src.indexOf('\n', from) + 1 || -1;
+    let to = Math.max(from, 0);
+    for (let line = cls.startLine; line <= (cls.endLine ?? cls.startLine); line++) {
+      const next = text.src.indexOf('\n', to);
+      if (next < 0) { to = text.src.length; break; }
+      to = next + 1;
+    }
+    return { text, from: Math.max(from, 0), to };
+  };
+  const above = (cls: Node): Node[] => {
+    const out: Node[] = [];
+    const seen = new Set([cls.id]);
+    for (let level = [cls]; level.length > 0 && out.length < 20;) {
+      const next: Node[] = [];
+      for (const c of level) for (const name of ctx.getSupertypes?.(c.name, 'php') ?? []) {
+        const up = classNamed(name, c.filePath);
+        if (up && !seen.has(up.id)) { seen.add(up.id); next.push(up); }
+      }
+      out.push(...next);
+      level = next;
+    }
+    return out;
+  };
+  let children: Map<string, Node[]> | null = null;
+  const below = (cls: Node): Node[] => {
+    if (!children) {
+      children = new Map();
+      for (const c of ctx.getNodesByKind('class')) {
+        if (c.language !== 'php' || isTestPath(c.filePath)) continue;
+        for (const name of ctx.getSupertypes?.(c.name, 'php') ?? []) {
+          const key = simpleName(name);
+          const of = children.get(key);
+          if (of) of.push(c); else children.set(key, [c]);
+        }
+      }
+    }
+    const out: Node[] = [];
+    const seen = new Set([cls.id]);
+    for (let level = [cls]; level.length > 0 && out.length < 500;) {
+      const next: Node[] = [];
+      for (const c of level) for (const down of children.get(c.name) ?? []) if (!seen.has(down.id)) { seen.add(down.id); next.push(down); }
+      out.push(...next);
+      level = next;
+    }
+    return out;
+  };
+  const families = new Map<string, Node[]>();
+  /** A class with those above and below it: whose code `$this` in it can be running. */
+  const familyOf = (cls: Node): Node[] => {
+    let of = families.get(cls.id);
+    if (!of) families.set(cls.id, (of = [cls, ...above(cls), ...below(cls)]));
+    return of;
+  };
+  interface Written { expr: string; at: number; text: Text }
+  const foundIn = new Map<string, Written[]>();
+  /** What `re`'s first group matches in the text of each of `classes`; `key` names the search. */
+  const writtenIn = (classes: Node[], key: string, re: RegExp): Written[] => {
+    const out: Written[] = [];
+    for (const c of classes) {
+      const k = `${c.id}#${key}`;
+      let found = foundIn.get(k);
+      if (!found) {
+        const { text, from, to } = bodyOf(c);
+        found = [...text.src.slice(from, to).matchAll(re)].map((m) => ({ expr: m[1]!.trim(), at: from + m.index!, text }));
+        foundIn.set(k, found);
+      }
+      out.push(...found);
+    }
+    return out;
+  };
+  /** Everything a property is set to, its default included. */
+  const propertySet = (cls: Node, name: string): Written[] => writtenIn(familyOf(cls), `$${name}`,
+    new RegExp(`(?:\\b(?:public|protected|private|static|var|readonly|\\??[A-Za-z_\\\\]+)\\s+\\$|\\$this->|\\b(?:self|static|parent)::\\$)${name}\\s*=(?![=>])\\s*([^;]*);`, 'g'));
+
   const functionNamed = (written: string, file: string): Node | null => {
     const found = ctx.getNodesByName(simpleName(written)).filter((n) => n.language === 'php' && n.kind === 'function');
     if (found.length <= 1) return found[0] ?? null;
@@ -179,9 +307,6 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     return exact.length === 1 ? exact[0]! : null;
   };
 
-  const classText = (cls: Node | null, src: string): string =>
-    cls ? src.split('\n').slice(cls.startLine - 1, cls.endLine ?? cls.startLine).join('\n') : '';
-
   /** The last `$name = value;` above `at` in the same function (or both outside one). */
   const lastAssigned = (name: string, src: string, at: number, nodes: readonly Node[]): { value: string; at: number } | null => {
     const from = Math.max(0, at - 20000);
@@ -193,29 +318,35 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
   };
 
   /** The class an expression in class position is of: `$this`, `self::class`, `Foo::class`, `'Foo'`, `new Foo()`, `$obj`. */
-  const classOf = (expr: string, src: string, at: number, file: string, nodes: readonly Node[]): Node | null => {
+  const classOf = (expr: string, src: string, at: number, file: string, nodes: readonly Node[], depth = 0): Node | null => {
     if (/^(?:&\s*)?\$this$|^(?:self|static)::class$|^__CLASS__$|^(?:get_class\(\s*\$this\s*\)|get_called_class\(\s*\))$/.test(expr)) {
       return enclosingClass(nodes, lineAt(src, at));
     }
+    if (/^\(?\s*new\s+(?:self|static)\b/.test(expr)) return enclosingClass(nodes, lineAt(src, at));
     const named = /^(\\?[A-Za-z_][\w\\]*)::class$/.exec(expr) ?? /^\(?\s*new\s+(\\?[A-Za-z_][\w\\]*)/.exec(expr);
     if (named) return classNamed(named[1]!, file);
     // `Foo::instance()`, `container()->get( Foo::class )`
     const made1 = /^(\\?[A-Za-z_][\w\\]*)::(?:get_?)?instance\(\s*\)$/i.exec(expr) ?? /->get\(\s*(\\?[A-Za-z_][\w\\]*)::class\s*\)$/.exec(expr);
     if (made1) return /^(?:self|static)$/.test(made1[1]!) ? enclosingClass(nodes, lineAt(src, at)) : classNamed(made1[1]!, file);
-    const property = /^\$this->([A-Za-z_]\w*)$/.exec(expr);
+    const property = /^(?:\$this->|(?:self|static)::\$)([A-Za-z_]\w*)$/.exec(expr);
     if (property) {
-      const body = classText(enclosingClass(nodes, lineAt(src, at)), src);
-      const type = new RegExp(`\\b(?:public|protected|private|readonly)\\s+\\??(\\\\?[A-Z][\\w\\\\]*)\\s+\\$${property[1]}\\b`).exec(body)
-        ?? new RegExp(`\\$this->${property[1]}\\s*=\\s*new\\s+(\\\\?[A-Za-z_][\\w\\\\]*)`).exec(body);
-      return type ? classNamed(type[1]!, file) : null;
+      const cls = enclosingClass(nodes, lineAt(src, at));
+      if (!cls || depth >= 3) return null;
+      const typed = writtenIn([cls, ...above(cls)], `:${property[1]}`,
+        new RegExp(`\\b(?:public|protected|private|readonly|static)\\s+\\??(\\\\?[A-Z][\\w\\\\]*)\\s+\\$${property[1]}\\b`, 'g'))[0];
+      if (typed) return classNamed(typed.expr, typed.text.file);
+      for (const set of propertySet(cls, property[1]!)) {
+        const of = set.expr === 'null' ? null : classOf(set.expr, set.text.src, set.at, set.text.file, set.text.nodes, depth + 1);
+        if (of) return of;
+      }
+      return null;
     }
     const text = plainString(expr);
     if (text !== null) return /^\\?[A-Za-z_][\w\\]*$/.test(text) ? classNamed(text, file) : null;
     const variable = /^(?:&\s*)?\$([A-Za-z_]\w*)$/.exec(expr);
     if (!variable) return null;
     const made = lastAssigned(variable[1]!, src, at, nodes);
-    const cls = made && /^new\s+(\\?[A-Za-z_][\w\\]*)/.exec(made.value);
-    return cls ? classNamed(cls[1]!, file) : null;
+    return made && depth < 3 ? classOf(made.value, src, made.at, file, nodes, depth + 1) : null;
   };
 
   const namedCallbackOf = (expr: string, src: string, at: number, file: string, nodes: readonly Node[]): Node | null => {
@@ -258,51 +389,176 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     return cls && methodOf(cls, method);
   };
 
-  /** The string a class constant holds, read from the class's own text. */
-  const constants = new Map<string, string | null>();
-  const constantOf = (cls: Node, name: string): string | null => {
-    const key = `${cls.id}#${name}`;
-    let value = constants.get(key);
-    if (value === undefined) {
-      const body = (ctx.readFile(cls.filePath) ?? '').split('\n').slice(cls.startLine - 1, cls.endLine ?? cls.startLine).join('\n');
-      const m = new RegExp(`\\bconst\\s+(?:string\\s+)?${name}\\s*=\\s*('[^']*'|"[^"]*")\\s*;`).exec(stripCommentsForRegex(body, 'php'));
-      value = m ? plainString(m[1]!) : null;
-      constants.set(key, value);
+  const joinAll = (sets: string[][]): string[] => {
+    let out = [''];
+    for (const set of sets) {
+      const with_ = out.length * set.length > MAX_VALUES ? [ANY] : set;
+      out = out.flatMap((a) => with_.map((b) => a + b));
     }
-    return value;
+    return [...new Set(out.map((n) => n.replace(/\0+/g, ANY)))];
   };
-  /** A hook's name, with ANY for each part only known when the code runs; null when nothing of it is known. */
-  const hookNameOf = (expr: string, src: string, at: number, file: string, nodes: readonly Node[], depth = 0): string | null => {
-    let name = '';
-    for (const part of joinedParts(expr)) {
-      const text = plainString(part);
-      if (text !== null) { name += text; continue; }
-      if (/^"[\s\S]*"$/.test(part)) {
-        name += part.slice(1, -1).replace(/\{\$[^}]*\}|\$\{[^}]*\}|\$\w+(?:->\w+|\[[^\]]*\])?/g, ANY);
-        continue;
-      }
-      let known: string | null = part === '__FUNCTION__' ? enclosingFn(nodes, lineAt(src, at))?.name ?? null : null;
-      const constant = /^(self|static|\\?[A-Za-z_][\w\\]*)::([A-Za-z_]\w*)$/.exec(part);
-      const property = /^(?:\$this->|(?:self|static)::\$)([A-Za-z_]\w*)$/.exec(part);
-      const variable = /^\$([A-Za-z_]\w*)$/.exec(part);
-      if (constant && constant[2] !== 'class') {
-        const cls = classOf(`${constant[1]}::class`, src, at, file, nodes);
-        known = cls && constantOf(cls, constant[2]!);
-      } else if (property) {
-        // Its default, when nothing in the class sets it again.
-        const body = classText(enclosingClass(nodes, lineAt(src, at)), src);
-        const set = new RegExp(`(?:->|::\\$)${property[1]}\\s*=(?!=)`).test(body);
-        const m = set ? null : new RegExp(`\\b(?:public|protected|private|static|var|string)\\s+\\$${property[1]}\\s*=\\s*('[^']*'|"[^"]*")\\s*;`).exec(body);
-        known = m ? plainString(m[1]!) : null;
-      } else if (variable && depth < 2) {
-        const made = lastAssigned(variable[1]!, src, at, nodes);
-        known = made && hookNameOf(made.value, src, made.at, file, nodes, depth + 1);
-      }
-      name += known ?? ANY;
+
+  /** The `foreach` around `at` that sets `$name`, or null when `$name` is set again after it. */
+  const walked = (name: string, t: Text, at: number, after: number): { list: string; key: boolean; at: number } | null => {
+    const from = Math.max(after, at - 20000, 0);
+    let found: { list: string; key: boolean; at: number } | null = null;
+    for (const m of t.src.slice(from, at).matchAll(/\bforeach\s*\(/g)) {
+      const start = from + m.index!;
+      const head = bracketBody(t.src, start + m[0].length);
+      const as = head === null ? -1 : head.search(/\sas\s(?![\s\S]*\sas\s)/);
+      if (as < 0) continue;
+      const names = splitTop(head!.slice(as + 4), '=>').map((n) => n.replace(/^&/, ''));
+      const index = names.indexOf(`$${name}`);
+      if (index >= 0) found = { list: head!.slice(0, as).trim(), key: names.length === 2 && index === 0, at: start };
     }
-    name = name.replace(/\0+/g, ANY);
-    return name === '' || name === ANY || (name.includes(ANY) && !saysEnough(name)) ? null : name;
+    return found && enclosingFn(t.nodes, lineAt(t.src, found.at))?.id === enclosingFn(t.nodes, lineAt(t.src, at))?.id ? found : null;
   };
+
+  /** What a function's parameter is given: by its own class, or its own file when it is no method. */
+  const given = (name: string, t: Text, at: number): Array<Written & { each?: true }> => {
+    const fn = enclosingFn(t.nodes, lineAt(t.src, at));
+    if (!fn) return [];
+    const { from, to } = bodyOf(fn);
+    const open = new RegExp(`\\bfunction\\s+&?${fn.name}\\s*\\(`).exec(t.src.slice(from, to));
+    const params = open && bracketBody(t.src, from + open.index + open[0].length);
+    const index = params ? splitTop(params, ',').findIndex((p) => new RegExp(`\\$${name}\\b`).test(p.split('=')[0]!)) : -1;
+    if (index < 0) return [];
+    const cls = fn.kind === 'method' ? enclosingClass(t.nodes, fn.startLine) : null;
+    const places = cls ? familyOf(cls).map(bodyOf) : [{ text: t, from: 0, to: t.src.length }];
+    const calls = new RegExp(cls ? `(?:\\$this->|\\b(?:self|static|parent)::)${fn.name}\\s*\\(` : `(?<![\\w$>:\\\\])(?<!function\\s)${fn.name}\\s*\\(`, 'g');
+    const lists = new RegExp(`\\barray_(walk|map)\\s*\\(`, 'g');
+    const passed = new RegExp(`['"]${fn.name}['"]`);
+    const out: Array<Written & { each?: true }> = [];
+    for (const { text, from: a, to: b } of places) {
+      const body = text.src.slice(a, b);
+      for (const m of body.matchAll(calls)) {
+        const inside = bracketBody(text.src, a + m.index! + m[0].length);
+        const arg = inside === null ? undefined : splitTop(inside, ',')[index];
+        if (arg) out.push({ expr: arg, at: a + m.index!, text });
+      }
+      if (index === 0 && passed.test(body)) for (const m of body.matchAll(lists)) {
+        const args = splitTop(bracketBody(text.src, a + m.index! + m[0].length) ?? '', ',');
+        const [list, by] = m[1] === 'walk' ? [args[0], args[1]] : [args[1], args[0]];
+        if (list && by && passed.test(by)) out.push({ expr: list, at: a + m.index!, text, each: true });
+      }
+    }
+    return out;
+  };
+
+  /** The keys or values of a list, each as the strings it can be; null when the list can't be read. */
+  const listOf = (expr: string, key: boolean, t: Text, at: number, depth: number): string[] | null => {
+    if (depth > MAX_DEPTH) return null;
+    const filtered = callArgs(expr, 'apply_filters');
+    if (filtered) return filtered[1] ? listOf(filtered[1], key, t, at, depth + 1) : null;
+    const wrapped = callArgs(expr, 'array_(?:unique|filter|values)');
+    if (wrapped) return wrapped[0] ? listOf(wrapped[0], key, t, at, depth + 1) : null;
+    const keys = callArgs(expr, 'array_keys');
+    if (keys) return keys[0] && !key ? listOf(keys[0], true, t, at, depth + 1) : null;
+    const merged = callArgs(expr, 'array_merge') ?? (splitTop(expr, ' + ').length > 1 ? splitTop(expr, ' + ') : null);
+    if (merged) return merged.flatMap((m) => listOf(m, key, t, at, depth + 1) ?? []);
+    const cast = /^\(array\)\s*([\s\S]*)$/.exec(expr);
+    if (cast) return listOf(cast[1]!, key, t, at, depth + 1);
+    const items = callArgs(expr, 'array') ?? (expr.startsWith('[') && bracketBody(expr, 1)?.length === expr.length - 2 ? splitTop(expr.slice(1, -1), ',') : null);
+    if (items) {
+      return items.filter((i) => i !== '').flatMap((item) => {
+        const pair = splitTop(item, '=>');
+        const part = key ? (pair.length === 2 ? pair[0]! : null) : pair[pair.length - 1]!;
+        return part === null ? [] : namesOf(part, t, at, depth + 1).filter((n) => n !== ANY);
+      });
+    }
+    const variable = /^\$([A-Za-z_]\w*)$/.exec(expr);
+    if (variable && variable[1] !== 'this') {
+      const made = lastAssigned(variable[1]!, t.src, at, t.nodes);
+      if (made) return listOf(made.value, key, t, made.at, depth + 1);
+      const from = given(variable[1]!, t, at).filter((g) => !g.each);
+      return from.length ? from.flatMap((g) => listOf(g.expr, key, g.text, g.at, depth + 1) ?? []) : null;
+    }
+    const member = memberOf(expr, t, at);
+    return member?.length ? member.flatMap((m) => listOf(m.expr, key, m.text, m.at, depth + 1) ?? []) : null;
+  };
+
+  /** What a property, a class constant or a method without arguments can hold; null for any other expression. */
+  const memberOf = (expr: string, t: Text, at: number): Written[] | null => {
+    const here = (): Node | null => enclosingClass(t.nodes, lineAt(t.src, at));
+    const property = /^(?:\$this->|(?:self|static)::\$)([A-Za-z_]\w*)$/.exec(expr);
+    if (property) {
+      const cls = here();
+      return cls ? propertySet(cls, property[1]!) : [];
+    }
+    const constant = /^(self|static|parent|\\?[A-Za-z_][\w\\]*)::([A-Za-z_]\w*)$/.exec(expr);
+    if (constant && constant[2] !== 'class') {
+      const own = /^(?:self|static|parent)$/.test(constant[1]!);
+      const cls = own ? here() : classNamed(constant[1]!, t.file);
+      if (!cls) return [];
+      const from = constant[1] === 'static' ? familyOf(cls) : [cls, ...above(cls)];
+      const found = writtenIn(from, `const ${constant[2]}`, new RegExp(`\\bconst\\s+(?:[A-Za-z]+\\s+)?${constant[2]}\\s*=\\s*([^;]*);`, 'g'));
+      return constant[1] === 'static' ? found : found.slice(0, 1);
+    }
+    const method = /^(?:\$this->|(?:self|static)::)([A-Za-z_]\w*)\(\s*\)$/.exec(expr);
+    if (method) {
+      const cls = here();
+      if (!cls) return [];
+      const out: Written[] = [];
+      for (const c of familyOf(cls)) {
+        const own = ctx.getNodesInFile(c.filePath).find((n) => n.kind === 'method' && n.name === method[1]
+          && n.startLine >= c.startLine && n.startLine <= (c.endLine ?? c.startLine));
+        if (own) out.push(...writtenIn([own], 'return', /\breturn\s+([^;]*);/g));
+      }
+      return out;
+    }
+    return null;
+  };
+
+  /** The strings `expr` can be, with ANY for each part that can't be worked out. */
+  const namesOf = (expr: string, t: Text, at: number, depth = 0): string[] => {
+    const text = plainString(expr);
+    if (text !== null) return [text];
+    if (depth > MAX_DEPTH || expr === '') return [ANY];
+    const parts = splitTop(expr, '.');
+    if (parts.length > 1) return joinAll(parts.map((p) => namesOf(p, t, at, depth + 1)));
+    if (/^"[\s\S]*"$/.test(expr)) {
+      const sets: string[][] = [];
+      let last = 0;
+      const inside = expr.slice(1, -1);
+      for (const m of inside.matchAll(/\{(\$[^}]*)\}|\$\{[^}]*\}|(\$\w+(?:->\w+)?)(\[[^\]]*\])?/g)) {
+        sets.push([inside.slice(last, m.index!)], m[3] ? [ANY] : namesOf(m[1] ?? m[2] ?? '', t, at, depth + 1));
+        last = m.index! + m[0].length;
+      }
+      return joinAll([...sets, [inside.slice(last)]]);
+    }
+    if (expr === '__FUNCTION__') return [enclosingFn(t.nodes, lineAt(t.src, at))?.name ?? ANY];
+    if (/^\\?current_(?:filter|action)\(\s*\)$/.test(expr)) {
+      const fn = enclosingFn(t.nodes, lineAt(t.src, at));
+      return [fn ? `${CURRENT}${fn.id}${CURRENT}` : ANY];
+    }
+    const either = splitTop(expr, '?');
+    if (either.length === 2) {
+      const [yes, no] = splitTop(either[1]!, ' : ');
+      if (yes && no) return [...new Set([...namesOf(yes, t, at, depth + 1), ...namesOf(no, t, at, depth + 1)])];
+    }
+    if (/^\([\s\S]*\)$/.test(expr) && bracketBody(expr, 1)?.length === expr.length - 2) return namesOf(expr.slice(1, -1).trim(), t, at, depth + 1);
+    const all = (found: Array<Written & { each?: true }>): string[] => {
+      const names = new Set(found.flatMap((f) => (f.each ? listOf(f.expr, false, f.text, f.at, depth + 1) ?? [ANY] : namesOf(f.expr, f.text, f.at, depth + 1))));
+      names.delete('');
+      return names.size === 0 || names.size > MAX_VALUES ? [ANY] : [...names];
+    };
+    const variable = /^\$([A-Za-z_]\w*)$/.exec(expr);
+    if (variable && variable[1] !== 'this') {
+      const made = lastAssigned(variable[1]!, t.src, at, t.nodes);
+      const each = walked(variable[1]!, t, at, made?.at ?? 0);
+      if (each) {
+        const list = listOf(each.list, each.key, t, each.at, depth + 1);
+        return list?.length && list.length <= MAX_VALUES ? [...new Set(list)] : [ANY];
+      }
+      if (made) return namesOf(made.value, t, made.at, depth + 1);
+      return all(given(variable[1]!, t, at));
+    }
+    const member = memberOf(expr, t, at);
+    return member ? all(member) : [ANY];
+  };
+  /** The names a hook written as `expr` can have, those that say too little left out. */
+  const hookNamesOf = (expr: string, t: Text, at: number): string[] =>
+    namesOf(expr, t, at).filter((n) => n !== '' && !/\s/.test(n) && (!n.includes(ANY) || saysEnough(n.replace(/\x01[^\x01]*\x01/g, 'current'))));
   const callbackOf = (expr: string, src: string, at: number, file: string, nodes: readonly Node[]): Callback | null => {
     let written = expr;
     let from = at;
@@ -322,14 +578,20 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     return node && { node };
   };
 
+  /** The hooks each callback runs on, by its node id. */
+  const hooksOf = new Map<string, Set<string>>();
+  const firings: Array<{ hook: string; firing: Firing; inTest: boolean }> = [];
+  /** The hooks something other than a test fires by their whole name. */
+  const firedByName = new Set<string>();
   let scanned = 0;
   for (const file of ctx.getAllFiles()) {
     if ((++scanned & 15) === 0) await onYield();
     if (!PHP_FILE.test(file)) continue;
     const content = ctx.readFile(file);
     if (!content || !hasWordPressHookPattern(file, content)) continue;
-    const src = stripCommentsForRegex(content, 'php');
-    const nodes = ctx.getNodesInFile(file);
+    const text = textOf(file);
+    const { src, nodes } = text;
+    const inTest = isTestPath(file);
     const fileNode = nodes.find((n) => n.kind === 'file');
     for (const m of src.matchAll(CALL_RE)) {
       const at = m.index!;
@@ -341,25 +603,42 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
         if (args.length < 2) continue;
         // `$loader->add_action( 'x', $object, 'method' )`: the plugin boilerplate's own list of hooks.
         if (m[1] && (args.length < 3 || plainString(args[2]!) === null)) continue;
-        const hook = hookNameOf(args[0]!, src, at, file, nodes);
-        const callback = hook ? callbackOf(m[1] ? `[${args[1]}, ${args[2]}]` : args[1]!, src, at, file, nodes) : null;
-        if (!hook || !callback) continue;
+        const hooks = hookNamesOf(args[0]!, text, at);
+        const callback = hooks.length ? callbackOf(m[1] ? `[${args[1]}, ${args[2]}]` : args[1]!, src, at, file, nodes) : null;
+        if (!callback) continue;
         const target = callback.node;
-        let of = registered.get(hook);
-        if (!of) registered.set(hook, (of = new Map()));
-        if (!of.has(target.id)) of.set(target.id, { target, file, line, closure: callback.closure });
+        for (const hook of hooks) {
+          let of = registered.get(hook);
+          if (!of) registered.set(hook, (of = new Map()));
+          if (!of.has(target.id)) of.set(target.id, { target, file, line, closure: callback.closure });
+          let runs = hooksOf.get(target.id);
+          if (!runs) hooksOf.set(target.id, (runs = new Set()));
+          runs.add(hook);
+        }
       } else if (!m[1]) {
         const written = args[FIRE_HOOK_ARG[fn]!];
-        const hook = written ? hookNameOf(written, src, at, file, nodes) : null;
+        const hooks = written ? hookNamesOf(written, text, at) : [];
         // A template fires its hooks outside any function.
         const source = enclosingFn(nodes, line) ?? fileNode;
-        if (!hook || !source) continue;
-        let of = fired.get(hook);
-        if (!of) fired.set(hook, (of = new Map()));
-        if (!of.has(source.id)) of.set(source.id, { source, file, line });
+        if (!source) continue;
+        for (const hook of hooks) firings.push({ hook, firing: { source, file, line }, inTest });
       }
     }
   }
+  // `current_filter() . '_done'`: once for each hook that runs the function it is in.
+  for (const { hook, firing, inTest } of firings) {
+    let names = [hook];
+    const current = /\x01([^\x01]*)\x01/.exec(hook);
+    if (current) names = [...(hooksOf.get(current[1]!) ?? [ANY])].map((n) => hook.replaceAll(current[0], n).replace(/\0+/g, ANY));
+    for (const name of names) {
+      if (name === ANY || name.includes(CURRENT)) continue;
+      if (!name.includes(ANY) && !inTest) firedByName.add(name);
+      let of = fired.get(name);
+      if (!of) fired.set(name, (of = new Map()));
+      if (!of.has(firing.source.id)) of.set(firing.source.id, firing);
+    }
+  }
+  await onYield();
 
   const edges: Edge[] = [];
   const linked = new Set<string>();
@@ -383,11 +662,20 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
       }
     }
   };
-  // Only names both sides spell the same, unknown parts included: a name that
-  // merely fits a pattern was wrong about as often as right on WooCommerce.
   for (const [hook, firings] of fired) {
     const callbacks = registered.get(hook);
     if (callbacks) join(hook, firings, callbacks, hook.includes(ANY));
+  }
+  // A hook nobody fires by its whole name is fired by a partly known one: the
+  // most specific that fits. (A hook somebody does fire by name is not claimed
+  // by a pattern: on WooCommerce that was wrong about as often as right.)
+  const patterns = [...fired.keys()].filter((n) => n.includes(ANY)).map((name) => ({ name, fits: patternOf(name), known: name.replaceAll(ANY, '').length }));
+  for (const [hook, callbacks] of registered) {
+    if (hook.includes(ANY) || firedByName.has(hook)) continue;
+    if ((++scanned & 15) === 0) await onYield();
+    const fitting = patterns.filter((p) => p.fits.test(hook));
+    const most = Math.max(0, ...fitting.map((p) => p.known));
+    for (const p of fitting) if (p.known === most) join(hook, fired.get(p.name)!, callbacks, true);
   }
 
   // What a running site did.
