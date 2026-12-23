@@ -23,8 +23,9 @@
  *    the mu-plugin in scripts/wordpress/ on a development site: which code
  *    fired a hook and what WordPress then ran. Those edges are `observed`.
  *
- * What can't be told links nothing. A core hook (`init`) links only when
- * WordPress itself is indexed: there is no firing code otherwise.
+ * The code that registers a callback links to it too (`references`), so one on a
+ * core hook (`init`), which only WordPress fires, is seen to be used.
+ * What can't be told links nothing.
  */
 import type { Edge, Node } from '../types';
 import type { ResolutionContext } from './types';
@@ -37,7 +38,7 @@ import { isTestPath } from '../search/query-utils';
 const PHP_FILE = /\.(?:php|inc|phtml)$/i;
 /** Not a method, a static call, a variable or a declaration of the same name. */
 const CALL_RE =
-  /(?:(->)|(?<![\w$>:])(?<!\bfunction\s{1,8}&?)\\?)(add_action|add_filter|do_action|apply_filters|do_action_ref_array|apply_filters_ref_array|do_action_deprecated|apply_filters_deprecated|wp_schedule_event|wp_schedule_single_event)\s*\(/g;
+  /(?:(->|::)(?=add_?(?:action|filter)\b)|(?<![\w$>:])(?<!\bfunction\s{1,8}&?)\\?)(addAction|addFilter|add_action|add_filter|do_action|apply_filters|do_action_ref_array|apply_filters_ref_array|do_action_deprecated|apply_filters_deprecated|wp_schedule_event|wp_schedule_single_event)\s*\(/g;
 /** Where the hook's name is among the arguments of a call that fires one. */
 const FIRE_HOOK_ARG: Readonly<Record<string, number>> = {
   do_action: 0, apply_filters: 0, do_action_ref_array: 0, apply_filters_ref_array: 0,
@@ -69,7 +70,7 @@ const MAX_ARGS_LENGTH = 4000;
 /** Whether an edit to this file can change what the pass finds (for sync). */
 export function hasWordPressHookPattern(filePath: string, content: string): boolean {
   return PHP_FILE.test(filePath)
-    && (/(?:add_action|add_filter|do_action|apply_filters|wp_schedule_)\w*\s*\(/.test(content) || SUBSCRIBED_RE.test(content));
+    && (/(?:add_?[Aa]ction|add_?[Ff]ilter|do_action|apply_filters|wp_schedule_)\w*\s*\(/.test(content) || SUBSCRIBED_RE.test(content));
 }
 
 /** The top-level arguments from just after a call's `(`, each trimmed; null when it doesn't close. */
@@ -224,15 +225,36 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     return best;
   };
 
-  /** The one class of this name; with several, the one in `file`, else the one whose namespace is written. */
+  /** The full names a file's `use` lines give its short ones, and its namespace. */
+  const namesIn = new Map<string, { ns: string; uses: Map<string, string> }>();
+  const fullName = (written: string, file: string): string => {
+    if (written.startsWith('\\')) return written.slice(1);
+    let names = namesIn.get(file);
+    if (!names) {
+      const { src } = textOf(file);
+      names = { ns: /^\s*(?:<\?php\s+)?namespace\s+([\w\\]+)/m.exec(src)?.[1] ?? '', uses: new Map() };
+      for (const m of src.matchAll(/^\s*use\s+(?!function\b|const\b)([\w\\]+)(?:\s+as\s+(\w+))?\s*;/gm)) names.uses.set(m[2] ?? simpleName(m[1]!), m[1]!.replace(/^\\/, ''));
+      for (const m of src.matchAll(/^\s*use\s+([\w\\]+)\\\{([^}]*)\}/gm)) for (const part of m[2]!.split(',')) {
+        const one = /^\s*([\w\\]+)(?:\s+as\s+(\w+))?\s*$/.exec(part);
+        if (one) names.uses.set(one[2] ?? simpleName(one[1]!), `${m[1]!.replace(/^\\/, '')}\\${one[1]}`);
+      }
+      namesIn.set(file, names);
+    }
+    const [head, ...rest] = written.split('\\');
+    const used = names.uses.get(head!);
+    return [used ?? (names.ns ? `${names.ns}\\${head}` : head!), ...rest].join('\\');
+  };
+  /** The one class of this name; with several, the one the name means in `file`. */
   const classNamed = (written: string, file: string): Node | null => {
     const found = ctx.getNodesByName(simpleName(written)).filter((n) => n.language === 'php' && CLASS_KINDS.has(n.kind));
     if (found.length <= 1) return found[0] ?? null;
+    const means = (full: string): Node | null => {
+      const exact = found.filter((n) => n.qualifiedName.replace(/\\/g, '::') === full.replace(/\\/g, '::'));
+      return exact.length === 1 ? exact[0]! : null;
+    };
     const here = found.filter((n) => n.filePath === file);
-    if (here.length === 1) return here[0]!;
-    const full = written.replace(/^\\/, '').replace(/\\/g, '::');
-    const exact = found.filter((n) => n.qualifiedName.replace(/\\/g, '::') === full);
-    return exact.length === 1 ? exact[0]! : null;
+    // A name in a string is always the full one.
+    return means(fullName(written, file)) ?? means(written.replace(/^\\/, '')) ?? (here.length === 1 && !written.includes('\\') ? here[0]! : null);
   };
 
   /** What one class extends, implements and uses: its own, not those of every class of its name. */
@@ -442,12 +464,23 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
       }
       return null;
     }
+    if (/\)$/.test(expr) && !/^\(?\s*new\b/.test(expr)) {
+      const text = textOf(file);
+      for (const w of depth < 3 ? memberOf(expr, text, at) ?? [] : []) {
+        const of = classOf(w.expr, w.text.src, w.at, w.text.file, w.text.nodes, depth + 1);
+        if (of) return of;
+      }
+      return null;
+    }
     const text = plainString(expr);
     if (text !== null) return /^\\?[A-Za-z_][\w\\]*$/.test(text) ? classNamed(text, file) : null;
     const variable = /^(?:&\s*)?\$([A-Za-z_]\w*)$/.exec(expr);
     if (!variable) return null;
     const made = lastAssigned(variable[1]!, src, at, nodes);
-    return made && depth < 3 ? classOf(made.value, src, made.at, file, nodes, depth + 1) : null;
+    if (made) return depth < 4 ? classOf(made.value, src, made.at, file, nodes, depth + 1) : null;
+    const fn = enclosingFn(nodes, lineAt(src, at));
+    const type = fn && paramsOf(fn).find((p) => p.name === variable[1])?.type;
+    return type ? classNamed(type, file) : null;
   };
 
   const namedCallbackOf = (expr: string, src: string, at: number, file: string, nodes: readonly Node[]): Node | null => {
@@ -471,6 +504,13 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
       if (method === undefined) return functionNamed(`${ns}\\${head}`, file);
       const cls = classNamed(`${ns}\\${head}`, file);
       return cls && methodOf(cls, method);
+    }
+    // `$n( 'boot' )`, with `$n = fn( $f ) => __NAMESPACE__ . "\\$f"`
+    const helped = /^\$([A-Za-z_]\w*)\(\s*(['"][\w\\]+['"])\s*\)$/.exec(expr);
+    if (helped) {
+      const made = lastAssigned(helped[1]!, src, at, nodes);
+      return made && CLOSURE_RE.test(made.value) && made.value.includes('__NAMESPACE__')
+        ? functionNamed(`${fullName('x', file).slice(0, -2)}\\${plainString(helped[2]!)}`, file) : null;
     }
     // `$this->boot(...)`, `self::boot(...)`, `boot(...)`
     const firstClass = /^(?:(\$this|self|static|\\?[A-Za-z_][\w\\]*)(?:->|::))?(\\?[A-Za-z_][\w\\]*)\s*\(\s*\.\.\.\s*\)$/.exec(expr);
@@ -519,8 +559,9 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     return found && enclosingFn(t.nodes, lineAt(t.src, found.at))?.id === enclosingFn(t.nodes, lineAt(t.src, at))?.id ? found : null;
   };
 
-  const paramLists = new Map<string, Array<{ name: string; preset: string | null }>>();
-  const paramsOf = (fn: Node): Array<{ name: string; preset: string | null }> => {
+  interface Param { name: string; preset: string | null; type?: string }
+  const paramLists = new Map<string, Param[]>();
+  const paramsOf = (fn: Node): Param[] => {
     let list = paramLists.get(fn.id);
     if (!list) {
       const { text, from, to } = bodyOf(fn);
@@ -528,7 +569,8 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
       const inside = open && bracketBody(text.src, from + open.index + open[0].length);
       list = (inside ? splitTop(inside, ',') : []).flatMap((p) => {
         const m = /\$([A-Za-z_]\w*)\s*(?:=\s*([\s\S]*))?$/.exec(p);
-        return m ? [{ name: m[1]!, preset: m[2] ?? null }] : [];
+        const type = /(?:^|[\s?])(\\?[A-Z][\w\\]*)\s+&?\s*\$/.exec(p)?.[1];
+        return m ? [{ name: m[1]!, preset: m[2] ?? null, ...(type ? { type } : {}) }] : [];
       });
       paramLists.set(fn.id, list);
     }
@@ -705,6 +747,13 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     const either = choices(expr);
     if (either) return [...new Set(either.flatMap((e) => namesOf(e, t, at, depth + 1)))];
     if (/^\([\s\S]*\)$/.test(expr) && bracketBody(expr, 1)?.length === expr.length - 2) return namesOf(expr.slice(1, -1).trim(), t, at, depth + 1);
+    const format = callArgs(expr, 'sprintf');
+    if (format) {
+      const parts = plainString(format[0] ?? '')?.split(/%(?:\d+\$)?[sd]/);
+      if (!parts || parts.some((p) => p.includes('%'))) return [ANY];
+      return joinAll(parts.flatMap((p, i) => (i === 0 ? [[p]] : [namesOf(format[i] ?? '', t, at, depth + 1), [p]])));
+    }
+    if (/^\\?[A-Z][A-Z0-9_]*(?:\\[A-Z][A-Z0-9_]*)*$/.test(expr)) return [globalConstant(simpleName(expr)) ?? ANY];
     const filtered = callArgs(expr, 'apply_filters');
     if (filtered) return filtered[1] ? namesOf(filtered[1], t, at, depth + 1) : [ANY];
     const all = (found: Written[]): string[] => {
@@ -750,6 +799,23 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     }
     const member = memberOf(expr, t, at);
     return member ? all(member) : [ANY];
+  };
+  const constantValues = new Map<string, string | null>();
+  /** What `const X = 'x';` outside a class or `define( 'X', 'x' )` gives a constant that is given one value. */
+  const globalConstant = (name: string): string | null => {
+    let value = constantValues.get(name);
+    if (value === undefined) {
+      const found = new Set<string>();
+      for (const n of ctx.getNodesByName(name)) {
+        if (n.language !== 'php' || n.kind !== 'constant') continue;
+        const { text, from } = bodyOf(n);
+        const m = new RegExp(`(?:\\bconst\\s+${name}\\s*=|\\bdefine\\s*\\(\\s*['"][\\w\\\\]*${name}['"]\\s*,)\\s*('[^']*'|"[^"$]*")`).exec(text.src.slice(from, from + 400));
+        found.add((m && plainString(m[1]!)) ?? '');
+      }
+      value = found.size === 1 ? [...found][0]! || null : null;
+      constantValues.set(name, value);
+    }
+    return value;
   };
   const paramNames = new Map<string, string[]>();
   /**
@@ -872,10 +938,10 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     };
     // `[ $this, 'output' ]` runs the method of the class the object is: once for each class it can be.
     const cls = /^(?:\[|array\s*\()\s*&?\s*\$this\s*,|^\$this->/i.test(written) ? enclosingClass(nodes, line) : null;
-    const kinds = cls && cls.kind === 'class' ? below(cls) : [];
+    const kinds = cls && (cls.kind === 'class' || cls.kind === 'trait') ? below(cls) : [];
     if (kinds.length === 0 || kinds.length > MAX_VALUES) { round(); return; }
     // An abstract class is never what the object is.
-    const isAbstract = /\babstract\b[^{;]*$/.test(src.slice(0, src.indexOf('{', bodyOf(cls!).from)).slice(-300));
+    const isAbstract = cls!.kind === 'trait' || /\babstract\b[^{;]*$/.test(src.slice(0, src.indexOf('{', bodyOf(cls!).from)).slice(-300));
     for (const kind of isAbstract ? kinds : [cls!, ...kinds]) {
       runningAs = { cls: kind, line: lineOf(kind) };
       round();
@@ -952,10 +1018,12 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     const text = textOf(file);
     for (const m of text.src.matchAll(CALL_RE)) {
       const args = readArgs(text.src, m.index! + m[0].length);
-      const site: Site_ = { file, at: m.index!, fn: m[2]!, onObject: !!m[1], args: args ?? [] };
-      const adds = site.fn === 'add_action' || site.fn === 'add_filter';
-      // `$loader->add_action( 'x', $object, 'method' )`: the plugin boilerplate's own list of hooks.
-      if (!args || (adds && args.length < 2) || (site.onObject && (!adds || args.length < 3 || plainString(args[2]!) === null))) continue;
+      const adds = /^add/.test(m[2]!);
+      const site: Site_ = { file, at: m.index!, fn: adds ? 'add_action' : m[2]!, onObject: !!m[1], args: args ?? [] };
+      // `$loader->add_action( 'x', $object, 'method' )`, `Hooks::addAction( 'x', Foo::class, 'method' )`: a plugin's own list of hooks.
+      if (!args || (adds && args.length < 2) || (site.onObject && !adds) || (!m[1] && /^add[AF]/.test(m[2]!))) continue;
+      // `Hooks::addAction( 'x', [ $this, 'boot' ] )` is as `add_action`; it takes no third argument that names a method.
+      if (site.onObject && (args.length < 3 || plainString(args[2]!) === null)) site.onObject = false;
       if (!readSite(site, false)) later.push(site);
     }
     if (SUBSCRIBED_RE.test(content)) readSubscribed(text);
@@ -975,6 +1043,7 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
         calls.lastIndex = 0;
         if (!content || !calls.test(content)) continue;
         const { src } = textOf(file);
+        calls.lastIndex = 0; // matchAll goes on from where test() stopped
         for (const m of src.matchAll(calls)) {
           const inside = bracketBody(src, m.index! + m[0].length);
           if (inside !== null) globalCalls.get(m[1]!)!.push({ file, at: m.index!, args: splitTop(inside, ',') });
@@ -1041,6 +1110,23 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     const fitting = patterns.filter((p) => p.fits.test(some));
     const most = Math.max(0, ...fitting.map((p) => p.known));
     for (const p of fitting) if (p.known === most) join(hook, fired.get(p.name)!, callbacks, true);
+  }
+
+  // Who put a callback on its hook. The hook may be one of WordPress's own, and
+  // then no code here fires it: without this the callback looks unused.
+  for (const [hook, callbacks] of registered) {
+    if ((++scanned & 15) === 0) await onYield();
+    for (const { target, closure, file, line } of callbacks.values()) {
+      if (closure) continue;
+      const nodes = ctx.getNodesInFile(file);
+      const by = enclosingFn(nodes, line) ?? nodes.find((n) => n.kind === 'file');
+      if (!by || by.id === target.id || linked.has(`${by.id}>${target.id}`)) continue;
+      linked.add(`${by.id}>${target.id}`);
+      edges.push({
+        source: by.id, target: target.id, kind: 'references', line, provenance: 'heuristic',
+        metadata: { synthesizedBy: 'wordpress-registration', event: hook.replaceAll(ANY, '*'), registeredAt: `${file}:${line}` },
+      });
+    }
   }
 
   // What a running site did.
