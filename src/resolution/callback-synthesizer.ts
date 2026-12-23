@@ -30,6 +30,7 @@ import { escapeRegExp, maxOf } from '../utils';
 import { cFnPointerDispatchEdges } from './c-fnptr-synthesizer';
 import { cppTemplateArgumentEdges } from './cpp-template-instantiations';
 import { goframeRouteEdges } from './goframe-synthesizer';
+import { hasWordPressHookPattern, wordPressHookEdges } from './wordpress-hook-synthesizer';
 import { goFuncFieldEdges } from './go-func-field-synthesizer';
 import { expoRouterReturnEdges } from './expo-router-synthesizer';
 import { nextLinkEdges, nextProxyEdges } from './next-router-synthesizer';
@@ -5327,6 +5328,7 @@ export function hasSynthesisPattern(filePath: string, source: string): boolean {
   // A wrapper renders the component it wraps (jsxEdges), in a file with no markup of its own too.
   if (WRAPPER_CALL_RE.test(content)) return true;
   if (hasConstAliasShape(filePath, content)) return true;
+  if (hasWordPressHookPattern(filePath, content)) return true;
   if (/\.(?:forEach|append|add|push|insert|fire|dispatchEvent|addListener|Use|GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD|Any|Handle)\s*\(/.test(content)) return true;
   if (/[\w$]\s*\[\s*[A-Za-z_$]/.test(content) || /\b(?:dispatch|commit)\s*\(/.test(content)) return true;
   const patterns = [THUNK_DECL_RE, CELERY_TASK_DECORATOR_RE, CELERY_DISPATCH_RE,
@@ -5419,6 +5421,8 @@ export const SYNTH_PASSES: SynthPassDef[] = [
     run: (q, c, y) => erlangBehaviourDispatchEdges(q, c, y),
   },
   { name: 'laravelEdges', gate: (has) => has('php'), run: (_q, c, y) => laravelEventEdges(c, y) },
+  // `do_action('x')` onto each callback `add_action('x', …)` registers, across plugins.
+  { name: 'wordPressHookEdges', gate: (has) => has('php'), run: (_q, c, y) => wordPressHookEdges(c, y) },
   {
     name: 'cFnPtrEdges',
     gate: (has) => has('c', 'cpp'),

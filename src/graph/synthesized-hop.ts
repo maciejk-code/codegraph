@@ -59,6 +59,11 @@ export function describeSynthesizedHop(edge: Edge | null | undefined): Synthesiz
     }
     case 'event-emitter':
       return hop(`event ${quoted(m.event, 'an event')}`);
+    case 'wordpress-hook':
+      return hop(
+        `WordPress hook ${quoted(m.event, 'a hook')}`,
+        `${m.closure ? ', a closure in it' : ''}${m.observed ? ', seen on a running site' : m.dynamic ? ', by a partly known name' : ''}`,
+      );
     case 'tauri-command':
       return hop(`Tauri command ${quoted(m.command, 'a command')}`, " — the frontend's invoke onto its Rust handler");
     case 'tauri-event': {
