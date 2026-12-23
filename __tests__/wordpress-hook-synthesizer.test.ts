@@ -161,6 +161,61 @@ add_action( 'page_show_shop', 'shown' ); add_filter( 'shop_page_save', 'saved' )
     ]);
   });
 
+  it('runs the method of the class $this is, each class on its own hooks', async () => {
+    write('a.php', `<?php
+abstract class Tab {
+  protected $id = '';
+  public function __construct() { add_action( 'tab_' . $this->id, array( $this, 'output' ) ); }
+  public function output() {}
+}
+class Tax_Tab extends Tab { public function __construct() { $this->id = 'tax'; parent::__construct(); } public function output() { tax(); } }
+class Mail_Tab extends Tab { protected $id = 'mail'; public function output() { mail_out(); } }
+class Plain_Tab extends Tab { protected $id = 'plain'; }
+function tax_page() { do_action( 'tab_tax' ); }
+function mail_page() { do_action( 'tab_mail' ); }
+function plain_page() { do_action( 'tab_plain' ); }`);
+    const cg = await CodeGraph.init(dir, { silent: true });
+    await cg.indexAll();
+    const rows = (cg as any).db.db.prepare(
+      `SELECT s.name src, t.qualified_name tgt FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+       WHERE json_extract(e.metadata, '$.synthesizedBy') = 'wordpress-hook' AND e.metadata NOT LIKE '%dynamic%' ORDER BY s.name, t.qualified_name`,
+    ).all() as { src: string; tgt: string }[];
+    cg.close?.();
+    const got = rows.map((r) => `${r.src} -> ${r.tgt}`);
+    expect(got).toContain('tax_page -> Tax_Tab::output');
+    expect(got).toContain('mail_page -> Mail_Tab::output');
+    expect(got).toContain('plain_page -> Tab::output');
+    expect(got).not.toContain('tax_page -> Tab::output');
+    expect(got).not.toContain('tax_page -> Mail_Tab::output');
+    expect(got).not.toContain('mail_page -> Tax_Tab::output');
+  });
+
+  it('keeps classes of one name in different namespaces apart', async () => {
+    write('base.php', `<?php\nnamespace A;\nabstract class Rest {\n  protected $type = '';\n  public function send() { do_action( "rest_{$this->type}_sent" ); }\n}`);
+    write('items.php', `<?php\nnamespace A\\Items;\nclass Controller extends \\A\\Rest {\n  protected $type = 'item';\n  public function own() { do_action( "own_{$this->type}_sent" ); }\n}`);
+    write('orders.php', `<?php\nnamespace A\\Orders;\nclass Controller extends \\A\\Rest {\n  protected $type = 'order';\n}`);
+    write('hooks.php', `<?php\nfunction item() {}\nfunction order() {}\nfunction wrong() {}\nadd_action( 'rest_item_sent', 'item' );\nadd_action( 'rest_order_sent', 'order' );\nadd_action( 'own_order_sent', 'wrong' );`);
+    expect(await load()).toEqual(['send -[rest_item_sent]-> item', 'send -[rest_order_sent]-> order']);
+  });
+
+  it('pairs each hook of a list with its own callback', async () => {
+    write('a.php', `<?php
+class Ajax {
+  public static function init() {
+    foreach ( array( 'add', 'remove' ) as $event ) { add_action( 'ajax_' . $event, array( __CLASS__, $event ) ); }
+    foreach ( [ 'opened' => 'on_open', 'closed' => 'on_close' ] as $hook => $method ) { add_action( $hook, [ __CLASS__, $method ] ); }
+  }
+  public static function add() {} public static function remove() {} public static function on_open() {} public static function on_close() {}
+}
+function f_add() { do_action( 'ajax_add' ); }
+function f_remove() { do_action( 'ajax_remove' ); }
+function f_open() { do_action( 'opened' ); }
+function f_close() { do_action( 'closed' ); }`);
+    expect(await load()).toEqual([
+      'f_add -[ajax_add]-> add', 'f_close -[closed]-> on_close', 'f_open -[opened]-> on_open', 'f_remove -[ajax_remove]-> remove',
+    ]);
+  });
+
   it('gives a hook fired by its whole name to no pattern, and the others to the most specific one', async () => {
     write('a.php', `<?php
 function wide( $x ) { do_action( 'acme_item_' . $x ); }

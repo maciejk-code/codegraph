@@ -184,6 +184,11 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     return exact.length === 1 ? exact[0]! : null;
   };
 
+  /** What one class extends, implements and uses: its own, not those of every class of its name. */
+  const parentsOf = (cls: Node): Node[] =>
+    ctx.getSupertypeNodes?.(cls.id)
+      ?? (ctx.getSupertypes?.(cls.name, 'php') ?? []).flatMap((name) => classNamed(name, cls.filePath) ?? []);
+
   /** `method` as `cls` declares it, or the nearest supertype or trait that does. */
   const methodOf = (cls: Node, method: string): Node | null => {
     const lower = method.toLowerCase();
@@ -197,10 +202,7 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
             && n.startLine >= c.startLine && n.startLine <= (c.endLine ?? c.startLine),
         );
         if (own) return own;
-        for (const name of ctx.getSupertypes?.(c.name, 'php') ?? []) {
-          const up = classNamed(name, c.filePath);
-          if (up && !seen.has(up.id)) { seen.add(up.id); above.push(up); }
-        }
+        for (const up of parentsOf(c)) if (!seen.has(up.id)) { seen.add(up.id); above.push(up); }
       }
       level = above;
     }
@@ -235,10 +237,7 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     const seen = new Set([cls.id]);
     for (let level = [cls]; level.length > 0 && out.length < 20;) {
       const next: Node[] = [];
-      for (const c of level) for (const name of ctx.getSupertypes?.(c.name, 'php') ?? []) {
-        const up = classNamed(name, c.filePath);
-        if (up && !seen.has(up.id)) { seen.add(up.id); next.push(up); }
-      }
+      for (const c of level) for (const up of parentsOf(c)) if (!seen.has(up.id)) { seen.add(up.id); next.push(up); }
       out.push(...next);
       level = next;
     }
@@ -250,10 +249,9 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
       children = new Map();
       for (const c of ctx.getNodesByKind('class')) {
         if (c.language !== 'php' || isTestPath(c.filePath)) continue;
-        for (const name of ctx.getSupertypes?.(c.name, 'php') ?? []) {
-          const key = simpleName(name);
-          const of = children.get(key);
-          if (of) of.push(c); else children.set(key, [c]);
+        for (const up of parentsOf(c)) {
+          const of = children.get(up.id);
+          if (of) of.push(c); else children.set(up.id, [c]);
         }
       }
     }
@@ -261,15 +259,20 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     const seen = new Set([cls.id]);
     for (let level = [cls]; level.length > 0 && out.length < 500;) {
       const next: Node[] = [];
-      for (const c of level) for (const down of children.get(c.name) ?? []) if (!seen.has(down.id)) { seen.add(down.id); next.push(down); }
+      for (const c of level) for (const down of children.get(c.id) ?? []) if (!seen.has(down.id)) { seen.add(down.id); next.push(down); }
       out.push(...next);
       level = next;
     }
     return out;
   };
+  /** Variables whose value is known while one round of a `foreach` is read. */
+  const bound = new Map<string, string>();
   const families = new Map<string, Node[]>();
   /** A class with those above and below it: whose code `$this` in it can be running. */
+  let runningAs: { cls: Node; line: Node[] } | null = null;
   const familyOf = (cls: Node): Node[] => {
+    // `$this` known to be one class: that class and what it extends.
+    if (runningAs && runningAs.line.some((c) => c.id === cls.id)) return runningAs.line;
     let of = families.get(cls.id);
     if (!of) families.set(cls.id, (of = [cls, ...above(cls), ...below(cls)]));
     return of;
@@ -291,9 +294,34 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     }
     return out;
   };
-  /** Everything a property is set to, its default included. */
-  const propertySet = (cls: Node, name: string): Written[] => writtenIn(familyOf(cls), `$${name}`,
-    new RegExp(`(?:\\b(?:public|protected|private|static|var|readonly|\\??[A-Za-z_\\\\]+)\\s+\\$|\\$this->|\\b(?:self|static|parent)::\\$)${name}\\s*=(?![=>])\\s*([^;]*);`, 'g'));
+  const lines = new Map<string, Node[]>();
+  const lineOf = (cls: Node): Node[] => {
+    let of = lines.get(cls.id);
+    if (!of) lines.set(cls.id, (of = [cls, ...above(cls)]));
+    return of;
+  };
+  /**
+   * What `find` gives for `$this` in `cls`: for each class the object can be,
+   * what the nearest class from it upwards has. So a value `cls` inherits is
+   * left out when it, or the class below it, has its own.
+   */
+  const nearest = (cls: Node, find: (c: Node) => Written[]): Written[] => {
+    const known = runningAs && runningAs.line.some((c) => c.id === cls.id) ? [runningAs.line] : [cls, ...below(cls)].map(lineOf);
+    const out = new Map<string, Written>();
+    for (const line of known) {
+      for (const c of line) {
+        const found = find(c);
+        for (const w of found) out.set(`${w.text.file}:${w.at}`, w);
+        if (found.length) break;
+      }
+    }
+    return [...out.values()];
+  };
+  /** Everything a property can be set to, its default included. */
+  const propertySet = (cls: Node, name: string): Written[] => {
+    const re = new RegExp(`(?:\\b(?:public|protected|private|static|var|readonly|\\??[A-Za-z_\\\\]+)\\s+\\$|\\$this->|\\b(?:self|static|parent)::\\$)${name}\\s*=(?![=>])\\s*([^;]*);`, 'g');
+    return nearest(cls, (c) => writtenIn([c], `$${name}`, re));
+  };
 
   const functionNamed = (written: string, file: string): Node | null => {
     const found = ctx.getNodesByName(simpleName(written)).filter((n) => n.language === 'php' && n.kind === 'function');
@@ -383,10 +411,13 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     const array = /^(?:\[|array\s*\()([\s\S]*)[\])]$/i.exec(expr);
     if (!array) return null;
     const pair = readArgs(`${array[1]})`, 0);
-    const method = pair?.length === 2 ? plainString(pair[1]!) : null;
+    const named = pair?.length !== 2 ? [] : plainString(pair[1]!) === null && bound.size ? namesOf(pair[1]!, textOf(file), at) : [plainString(pair[1]!)];
+    const method = named.length === 1 ? named[0]! : null;
     if (!method || !/^\w+$/.test(method)) return null;
     const cls = classOf(pair![0]!, src, at, file, nodes);
-    return cls && methodOf(cls, method);
+    // On `$this`, the method the running class has.
+    const running = cls && runningAs && /^(?:&\s*)?\$this$/.test(pair![0]!) && runningAs.line.some((c) => c.id === cls.id) ? runningAs.cls : cls;
+    return running && methodOf(running, method);
   };
 
   const joinAll = (sets: string[][]): string[] => {
@@ -398,10 +429,11 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     return [...new Set(out.map((n) => n.replace(/\0+/g, ANY)))];
   };
 
+  interface Walk { list: string; key: boolean; at: number; names: string[] }
   /** The `foreach` around `at` that sets `$name`, or null when `$name` is set again after it. */
-  const walked = (name: string, t: Text, at: number, after: number): { list: string; key: boolean; at: number } | null => {
+  const walked = (name: string, t: Text, at: number, after: number): Walk | null => {
     const from = Math.max(after, at - 20000, 0);
-    let found: { list: string; key: boolean; at: number } | null = null;
+    let found: Walk | null = null;
     for (const m of t.src.slice(from, at).matchAll(/\bforeach\s*\(/g)) {
       const start = from + m.index!;
       const head = bracketBody(t.src, start + m[0].length);
@@ -409,7 +441,7 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
       if (as < 0) continue;
       const names = splitTop(head!.slice(as + 4), '=>').map((n) => n.replace(/^&/, ''));
       const index = names.indexOf(`$${name}`);
-      if (index >= 0) found = { list: head!.slice(0, as).trim(), key: names.length === 2 && index === 0, at: start };
+      if (index >= 0) found = { list: head!.slice(0, as).trim(), key: names.length === 2 && index === 0, at: start, names };
     }
     return found && enclosingFn(t.nodes, lineAt(t.src, found.at))?.id === enclosingFn(t.nodes, lineAt(t.src, at))?.id ? found : null;
   };
@@ -445,37 +477,43 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     return out;
   };
 
-  /** The keys or values of a list, each as the strings it can be; null when the list can't be read. */
-  const listOf = (expr: string, key: boolean, t: Text, at: number, depth: number): string[] | null => {
+  interface Item { key: string | null; value: string; at: number; text: Text }
+  /** The items a list is written with; null when it can't be read. */
+  const itemsOf = (expr: string, t: Text, at: number, depth: number): Item[] | null => {
     if (depth > MAX_DEPTH) return null;
     const filtered = callArgs(expr, 'apply_filters');
-    if (filtered) return filtered[1] ? listOf(filtered[1], key, t, at, depth + 1) : null;
+    if (filtered) return filtered[1] ? itemsOf(filtered[1], t, at, depth + 1) : null;
     const wrapped = callArgs(expr, 'array_(?:unique|filter|values)');
-    if (wrapped) return wrapped[0] ? listOf(wrapped[0], key, t, at, depth + 1) : null;
+    if (wrapped) return wrapped[0] ? itemsOf(wrapped[0], t, at, depth + 1) : null;
     const keys = callArgs(expr, 'array_keys');
-    if (keys) return keys[0] && !key ? listOf(keys[0], true, t, at, depth + 1) : null;
+    if (keys) return keys[0] ? (itemsOf(keys[0], t, at, depth + 1) ?? []).flatMap((i) => (i.key === null ? [] : [{ ...i, key: null, value: i.key }])) : null;
     const merged = callArgs(expr, 'array_merge') ?? (splitTop(expr, ' + ').length > 1 ? splitTop(expr, ' + ') : null);
-    if (merged) return merged.flatMap((m) => listOf(m, key, t, at, depth + 1) ?? []);
+    if (merged) return merged.flatMap((m) => itemsOf(m, t, at, depth + 1) ?? []);
     const cast = /^\(array\)\s*([\s\S]*)$/.exec(expr);
-    if (cast) return listOf(cast[1]!, key, t, at, depth + 1);
+    if (cast) return itemsOf(cast[1]!, t, at, depth + 1);
     const items = callArgs(expr, 'array') ?? (expr.startsWith('[') && bracketBody(expr, 1)?.length === expr.length - 2 ? splitTop(expr.slice(1, -1), ',') : null);
     if (items) {
-      return items.filter((i) => i !== '').flatMap((item) => {
+      return items.filter((i) => i !== '').map((item) => {
         const pair = splitTop(item, '=>');
-        const part = key ? (pair.length === 2 ? pair[0]! : null) : pair[pair.length - 1]!;
-        return part === null ? [] : namesOf(part, t, at, depth + 1).filter((n) => n !== ANY);
+        return { key: pair.length === 2 ? pair[0]! : null, value: pair[pair.length - 1]!, at, text: t };
       });
     }
     const variable = /^\$([A-Za-z_]\w*)$/.exec(expr);
     if (variable && variable[1] !== 'this') {
       const made = lastAssigned(variable[1]!, t.src, at, t.nodes);
-      if (made) return listOf(made.value, key, t, made.at, depth + 1);
+      if (made) return itemsOf(made.value, t, made.at, depth + 1);
       const from = given(variable[1]!, t, at).filter((g) => !g.each);
-      return from.length ? from.flatMap((g) => listOf(g.expr, key, g.text, g.at, depth + 1) ?? []) : null;
+      return from.length ? from.flatMap((g) => itemsOf(g.expr, g.text, g.at, depth + 1) ?? []) : null;
     }
     const member = memberOf(expr, t, at);
-    return member?.length ? member.flatMap((m) => listOf(m.expr, key, m.text, m.at, depth + 1) ?? []) : null;
+    return member?.length ? member.flatMap((m) => itemsOf(m.expr, m.text, m.at, depth + 1) ?? []) : null;
   };
+  /** The keys or values of a list, each as the strings it can be; null when the list can't be read. */
+  const listOf = (expr: string, key: boolean, t: Text, at: number, depth: number): string[] | null =>
+    itemsOf(expr, t, at, depth)?.flatMap((i) => {
+      const part = key ? i.key : i.value;
+      return part === null ? [] : namesOf(part, i.text, i.at, depth + 1).filter((n) => n !== ANY);
+    }) ?? null;
 
   /** What a property, a class constant or a method without arguments can hold; null for any other expression. */
   const memberOf = (expr: string, t: Text, at: number): Written[] | null => {
@@ -498,13 +536,11 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     if (method) {
       const cls = here();
       if (!cls) return [];
-      const out: Written[] = [];
-      for (const c of familyOf(cls)) {
+      return nearest(cls, (c) => {
         const own = ctx.getNodesInFile(c.filePath).find((n) => n.kind === 'method' && n.name === method[1]
           && n.startLine >= c.startLine && n.startLine <= (c.endLine ?? c.startLine));
-        if (own) out.push(...writtenIn([own], 'return', /\breturn\s+([^;]*);/g));
-      }
-      return out;
+        return own ? writtenIn([own], 'return', /\breturn\s+([^;]*);/g) : [];
+      });
     }
     return null;
   };
@@ -544,6 +580,8 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
     };
     const variable = /^\$([A-Za-z_]\w*)$/.exec(expr);
     if (variable && variable[1] !== 'this') {
+      const known = bound.get(variable[1]!);
+      if (known !== undefined) return [known];
       const made = lastAssigned(variable[1]!, t.src, at, t.nodes);
       const each = walked(variable[1]!, t, at, made?.at ?? 0);
       if (each) {
@@ -569,6 +607,11 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
       }
       const variable = /^\$([A-Za-z_]\w*)$/.exec(written);
       if (!variable || variable[1] === 'this') break;
+      const known = bound.get(variable[1]!);
+      if (known !== undefined) {
+        const node = known.includes(ANY) ? null : namedCallbackOf(`'${known.replace(/\\/g, '\\\\')}'`, src, from, file, nodes);
+        return node && { node };
+      }
       const made = lastAssigned(variable[1]!, src, from, nodes);
       if (!made) return null;
       written = made.value;
@@ -603,17 +646,54 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
         if (args.length < 2) continue;
         // `$loader->add_action( 'x', $object, 'method' )`: the plugin boilerplate's own list of hooks.
         if (m[1] && (args.length < 3 || plainString(args[2]!) === null)) continue;
-        const hooks = hookNamesOf(args[0]!, text, at);
-        const callback = hooks.length ? callbackOf(m[1] ? `[${args[1]}, ${args[2]}]` : args[1]!, src, at, file, nodes) : null;
-        if (!callback) continue;
-        const target = callback.node;
-        for (const hook of hooks) {
-          let of = registered.get(hook);
-          if (!of) registered.set(hook, (of = new Map()));
-          if (!of.has(target.id)) of.set(target.id, { target, file, line, closure: callback.closure });
-          let runs = hooksOf.get(target.id);
-          if (!runs) hooksOf.set(target.id, (runs = new Set()));
-          runs.add(hook);
+        const written = m[1] ? `[${args[1]}, ${args[2]}]` : args[1]!;
+        const register = (): void => {
+          const hooks = hookNamesOf(args[0]!, text, at);
+          const callback = hooks.length ? callbackOf(written, src, at, file, nodes) : null;
+          if (!callback) return;
+          const target = callback.node;
+          for (const hook of hooks) {
+            let of = registered.get(hook);
+            if (!of) registered.set(hook, (of = new Map()));
+            if (!of.has(target.id)) of.set(target.id, { target, file, line, closure: callback.closure });
+            let runs = hooksOf.get(target.id);
+            if (!runs) hooksOf.set(target.id, (runs = new Set()));
+            runs.add(hook);
+          }
+        };
+        // `foreach ( $hooks as $hook => $method ) add_action( $hook, [ $this, $method ] )`: item by item,
+        // so each hook goes with its own method.
+        const round = (): void => {
+          const used = /\$([A-Za-z_]\w*)(?!\w|->|::)/g;
+          for (const v of CLOSURE_RE.test(written) ? [] : written.matchAll(used)) {
+            if (v[1] === 'this') continue;
+            const walk = walked(v[1]!, text, at, lastAssigned(v[1]!, src, at, nodes)?.at ?? 0);
+            const items = walk && itemsOf(walk.list, text, walk.at, 1);
+            if (!walk || !items || items.length > MAX_VALUES) continue;
+            const [value, key] = [walk.names[walk.names.length - 1]!, walk.names.length === 2 ? walk.names[0]! : null];
+            for (const item of items) {
+              const values = namesOf(item.value, item.text, item.at, 1);
+              const keys = item.key === null ? [] : namesOf(item.key, item.text, item.at, 1);
+              if (values.length === 1 && values[0] !== ANY) bound.set(value.slice(1), values[0]!);
+              if (key && keys.length === 1 && keys[0] !== ANY) bound.set(key.slice(1), keys[0]!);
+              if (bound.size) register();
+              bound.clear();
+            }
+            return;
+          }
+          register();
+        };
+        // `[ $this, 'output' ]` runs the method of the class the object is: once for each class it can be.
+        const cls = /^(?:\[|array\s*\()\s*&?\s*\$this\s*,|^\$this->/i.test(written) ? enclosingClass(nodes, line) : null;
+        const kinds = cls && cls.kind === 'class' ? below(cls) : [];
+        const each = kinds.length > 0 && kinds.length <= MAX_VALUES;
+        if (!each) round();
+        // An abstract class is never what the object is.
+        const isAbstract = cls && /\babstract\b[^{;]*$/.test(src.slice(0, src.indexOf('{', bodyOf(cls).from)).slice(-300));
+        if (each) for (const kind of isAbstract ? kinds : [cls!, ...kinds]) {
+          runningAs = { cls: kind, line: lineOf(kind) };
+          round();
+          runningAs = null;
         }
       } else if (!m[1]) {
         const written = args[FIRE_HOOK_ARG[fn]!];
@@ -671,9 +751,11 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
   // by a pattern: on WooCommerce that was wrong about as often as right.)
   const patterns = [...fired.keys()].filter((n) => n.includes(ANY)).map((name) => ({ name, fits: patternOf(name), known: name.replaceAll(ANY, '').length }));
   for (const [hook, callbacks] of registered) {
-    if (hook.includes(ANY) || firedByName.has(hook)) continue;
+    if (firedByName.has(hook) || (hook.includes(ANY) && fired.has(hook))) continue;
     if ((++scanned & 15) === 0) await onYield();
-    const fitting = patterns.filter((p) => p.fits.test(hook));
+    // A name partly known here too fits a wider one: `settings_email_*` is fired by `settings_*`.
+    const some = hook.replaceAll(ANY, 'x');
+    const fitting = patterns.filter((p) => p.fits.test(some));
     const most = Math.max(0, ...fitting.map((p) => p.known));
     for (const p of fitting) if (p.known === most) join(hook, fired.get(p.name)!, callbacks, true);
   }
