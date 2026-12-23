@@ -1023,7 +1023,11 @@ export async function wordPressHookEdges(ctx: ResolutionContext, onYield: MaybeY
       // `$loader->add_action( 'x', $object, 'method' )`, `Hooks::addAction( 'x', Foo::class, 'method' )`: a plugin's own list of hooks.
       if (!args || (adds && args.length < 2) || (site.onObject && !adds) || (!m[1] && /^add[AF]/.test(m[2]!))) continue;
       // `Hooks::addAction( 'x', [ $this, 'boot' ] )` is as `add_action`; it takes no third argument that names a method.
-      if (site.onObject && (args.length < 3 || plainString(args[2]!) === null)) site.onObject = false;
+      if (site.onObject && (args.length < 3 || plainString(args[2]!) === null)) {
+        // A bare name says too little there: whose `add_action` it is isn't known.
+        if (plainString(args[1]!) !== null) continue;
+        site.onObject = false;
+      }
       if (!readSite(site, false)) later.push(site);
     }
     if (SUBSCRIBED_RE.test(content)) readSubscribed(text);
