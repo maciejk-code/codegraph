@@ -120,9 +120,56 @@ add_action( 'acme_saved_post', 'saved_post' ); add_action( 'acme_other', 'other'
 add_action( 'acme_wide_1', 'other' ); add_action( 'acme_go', 'gone' ); function gone() {}
 function same( $t ) { add_action( "acme_saved_{$t}", 'other' ); }`);
     expect(await load()).toEqual([
-      'go -[acme_go]-> gone', 'go -[acme_later]-> later', 'go -[acme_order_paid]-> paid', 'go -[acme_saved_*]-> other',
+      'go -[acme_go]-> gone', 'go -[acme_later]-> later', 'go -[acme_order_paid]-> paid', 'go -[acme_saved_*]-> other', 'go -[acme_saved_post]-> saved_post',
       'go -[h_closure]-> with_closure', 'go -[h_loader]-> styles', 'go -[h_single]-> single', 'go -[h_var]-> with_variable',
     ]);
+  });
+
+  it('works a name out: properties up and down the classes, lists, methods, parameters, current_filter()', async () => {
+    write('a.php', `<?php
+abstract class Page {
+  protected $id = '';
+  protected $hooks = array();
+  public function show() { do_action( 'page_show_' . $this->id ); }
+  public function save( $v ) { return apply_filters( $this->prefix() . 'save', $v ); }
+  protected function prefix() { return 'page_'; }
+  public function listen() { $names = array_keys( $this->hooks ); array_walk( $names, array( $this, 'one' ) ); }
+  public function one( $name ) { add_action( $name, array( $this, 'heard' ) ); }
+  public function heard() { $f = current_filter(); do_action( $f . '_done' ); }
+}
+class Shop_Page extends Page {
+  protected $hooks = array( 'shop_opened' => 'old_a', 'shop_closed' => 'old_b' );
+  public function __construct() { $this->id = 'shop'; }
+  protected function prefix() { return 'shop_page_'; }
+}
+class Mail {
+  private static $instance;
+  public static function init() {
+    self::$instance = new self();
+    foreach ( apply_filters( 'mail_hooks', array( 'shop_opened', 'paid' ) ) as $hook ) { add_action( $hook, array( self::$instance, 'queue' ) ); }
+  }
+  public function queue() {}
+}
+function open_shop() { do_action( 'shop_opened' ); }
+function pay() { do_action( 'paid' ); }`);
+    write('b.php', `<?php
+function shown() {} function saved() {} function done() {}
+add_action( 'page_show_shop', 'shown' ); add_filter( 'shop_page_save', 'saved' ); add_action( 'shop_opened_done', 'done' );`);
+    expect(await load()).toEqual([
+      'heard -[shop_opened_done]-> done', 'open_shop -[shop_opened]-> heard', 'open_shop -[shop_opened]-> queue',
+      'pay -[paid]-> queue', 'save -[shop_page_save]-> saved', 'show -[page_show_shop]-> shown',
+    ]);
+  });
+
+  it('gives a hook fired by its whole name to no pattern, and the others to the most specific one', async () => {
+    write('a.php', `<?php
+function wide( $x ) { do_action( 'acme_item_' . $x ); }
+function narrow( $x ) { do_action( 'acme_item_sold_' . $x ); }
+function named() { do_action( 'acme_item_named' ); }`);
+    write('b.php', `<?php
+function a() {} function b() {} function c() {}
+add_action( 'acme_item_named', 'a' ); add_action( 'acme_item_sold_out', 'b' ); add_action( 'acme_item_new', 'c' );`);
+    expect(await load()).toEqual(['named -[acme_item_named]-> a', 'narrow -[acme_item_sold_out]-> b', 'wide -[acme_item_new]-> c']);
   });
 
   it('adds what a recording of a running site saw, by name, or by line text for a closure that moved', async () => {
