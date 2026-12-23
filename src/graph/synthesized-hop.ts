@@ -59,6 +59,8 @@ export function describeSynthesizedHop(edge: Edge | null | undefined): Synthesiz
     }
     case 'event-emitter':
       return hop(`event ${quoted(m.event, 'an event')}`);
+    case 'wordpress-registration':
+      return hop(`put on the WordPress hook ${quoted(m.event, 'a hook')}`);
     case 'wordpress-hook':
       return hop(
         `WordPress hook ${quoted(m.event, 'a hook')}`,

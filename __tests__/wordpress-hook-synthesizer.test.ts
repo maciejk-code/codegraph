@@ -216,6 +216,42 @@ function f_close() { do_action( 'closed' ); }`);
     ]);
   });
 
+  it('links what registers a callback to it, on a hook only WordPress fires', async () => {
+    write('a.php', `<?php\nnamespace Acme;\nfunction boot() {}\nfunction helped() {}\nfunction setup() {\n  $n = function ( $f ) { return __NAMESPACE__ . "\\\\$f"; };\n  add_action( 'init', __NAMESPACE__ . '\\boot' );\n  add_action( 'init', $n( 'helped' ) );\n}`);
+    const cg = await CodeGraph.init(dir, { silent: true });
+    await cg.indexAll();
+    const rows = (cg as any).db.db.prepare(
+      `SELECT s.name src, t.name tgt, e.kind FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+       WHERE json_extract(e.metadata, '$.synthesizedBy') = 'wordpress-registration' ORDER BY t.name`,
+    ).all() as { src: string; tgt: string; kind: string }[];
+    cg.close?.();
+    expect(rows.map((r) => `${r.src} ${r.kind} ${r.tgt}`)).toEqual(['setup references boot', 'setup references helped']);
+  });
+
+  it('reads subscriber lists, a wrapper around add_filter, a name appended to, and one set in a branch', async () => {
+    write('a.php', `<?php
+class Sub { public static function get_subscribed_events() { return array( 'sub_one' => 'one', 'sub_two' => array( 'two', 5 ), 'sub_three' => array( array( 'three', 1 ), array( 'four', 2 ) ) ); }
+  public function one() {} public function two() {} public function three() {} public function four() {} }
+abstract class Field { public $name = ''; public function __construct() { $this->on( 'load', array( $this, 'load' ) ); }
+  public function on( $tag = '', $cb = '' ) { $tag .= '/type=' . $this->name; add_filter( $tag, $cb ); } }
+class Text_Field extends Field { public $name = 'text'; public function load() {} }
+function wrap( $hook = '', $cb = null ) { add_action( $hook, $cb ); }
+function wrapped() {} function int_cb() {} function text_cb() {}
+add_filter( 'count_int', 'int_cb' ); add_filter( 'count_text', 'text_cb' );`);
+    write('b.php', `<?php
+wrap( 'wrapped_hook', 'wrapped' );
+function fire( $int ) {
+  do_action( 'sub_one' ); do_action( 'sub_two' ); do_action( 'sub_three' ); do_action( 'load/type=text' ); do_action( 'wrapped_hook' );
+  $f = 'count_text';
+  if ( $int ) { $f = 'count_int'; }
+  apply_filters( $f, 1 );
+}`);
+    expect(await load()).toEqual([
+      'fire -[count_int]-> int_cb', 'fire -[count_text]-> text_cb', 'fire -[load/type=text]-> load', 'fire -[sub_one]-> one',
+      'fire -[sub_three]-> four', 'fire -[sub_three]-> three', 'fire -[sub_two]-> two', 'fire -[wrapped_hook]-> wrapped',
+    ]);
+  });
+
   it('gives a hook fired by its whole name to no pattern, and the others to the most specific one', async () => {
     write('a.php', `<?php
 function wide( $x ) { do_action( 'acme_item_' . $x ); }
